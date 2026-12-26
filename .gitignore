@@ -1,0 +1,6 @@
+.dart_tool/
+build/
+*.apk
+*.log
+.env
+config.local.yaml
