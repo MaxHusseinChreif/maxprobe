@@ -1,10 +1,9 @@
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:maxprobe/src/cli.dart';
 import 'package:maxprobe/src/config.dart';
 import 'package:maxprobe/src/device.dart';
-import 'package:maxprobe/src/dns_filter.dart';
+import 'package:maxprobe/src/dns.dart';
 import 'package:maxprobe/src/maximo.dart';
 import 'package:maxprobe/src/redact.dart';
 import 'package:maxprobe/src/templates.dart';
@@ -15,21 +14,20 @@ import 'package:test/test.dart';
 import 'helpers.dart';
 
 class FakeDevice extends Device {
-  FakeDevice({this.network = false, this.names = const {}});
-  final bool network;
+  FakeDevice({this.names = const {}, this.stuck = false}) : super(slots.first);
   final Set<String> names;
+  final bool stuck;
   bool airplaneOn = false;
   @override
-  Future<bool> airplane([bool? on]) async => airplaneOn = on ?? airplaneOn;
-  @override
-  Future<bool> pings(String address) async => network;
+  Future<bool> airplane([bool? on]) async =>
+      airplaneOn = stuck ? airplaneOn : on ?? airplaneOn;
   @override
   Future<bool> resolves(String name) async => names.contains(name);
 }
 
 /// Reports each amount of free memory in turn, then keeps the last one.
 class MemoryDevice extends Device {
-  MemoryDevice(this.freeMb);
+  MemoryDevice(this.freeMb) : super(slots.first);
   final List<int> freeMb;
   int reads = 0;
   @override
@@ -40,53 +38,54 @@ class MemoryDevice extends Device {
   }
 }
 
-Uint8List question(String name, {int type = 1}) => Uint8List.fromList([
-  ...[7, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0],
-  for (final l in name.split('.')) ...[l.length, ...l.codeUnits],
-  ...[0, 0, type, 0, 1],
-]);
-
 void main() {
-  group('network guard', () {
-    const host = 'dev.maximo.example.com';
-    test('offline app: refuses a device that has a network', () async {
-      final app = makeApp(offlineApp);
-      await expectLater(
-        checkNetwork(FakeDevice(network: true), app),
-        blocked('offline only'),
-      );
-      final d = FakeDevice();
-      await checkNetwork(d, app);
+  group('network', () {
+    const host = 'maximo.example.com';
+    Future<void> set(FakeDevice d, {bool on = true, String? host}) =>
+        setNetwork(d, on: on, host: host, pause: Duration.zero);
+
+    test('is off for an offline scenario, and back on for the next', () async {
+      final d = FakeDevice(names: {host});
+      await set(d, on: false, host: host);
       expect(d.airplaneOn, isTrue);
+      await set(d, host: host);
+      expect(d.airplaneOn, isFalse);
+      await expectLater(
+        set(FakeDevice(stuck: true), on: false),
+        blocked('airplane mode'),
+      );
     });
 
-    test('offline app: a run that ends with a network is refused', () async {
-      final d = FakeDevice();
-      await expectLater(
-        checkStillOffline(d, makeApp(offlineApp)),
-        blocked('turned on during'),
-      );
-      expect(d.airplaneOn, isTrue);
-      await checkStillOffline(d, makeApp(offlineApp));
-      await checkStillOffline(FakeDevice(), makeApp(onlineApp));
+    test('says so when the server cannot be found', () async {
+      await expectLater(set(FakeDevice(), host: host), blocked('SERVER_URL'));
+      // Without a server there is nothing to wait for.
+      await set(FakeDevice());
     });
+  });
 
-    test('online app: refuses when other servers can be found', () async {
-      final d = FakeDevice(names: {host, 'example.com'});
-      await expectLater(
-        checkNetwork(d, makeApp(onlineApp)),
-        blocked('filter is not working'),
-      );
-      expect(d.airplaneOn, isTrue);
-      await checkNetwork(FakeDevice(names: {host}), makeApp(onlineApp));
+  test('the emulator gets a DNS server that answers', () async {
+    // Knows one name only, and says that any other does not exist.
+    final dns = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(dns.close);
+    dns.listen((_) {
+      final d = dns.receive();
+      if (d == null) return;
+      final ok = String.fromCharCodes(d.data).contains('internal');
+      final reply = [...d.data]
+        ..[3] = ok ? 0x80 : 0x83
+        ..[7] = ok ? 1 : 0;
+      dns.send(reply, d.address, d.port);
     });
+    Future<String?> find(String host) =>
+        workingDns(host, servers: ['127.0.0.9', '127.0.0.1'], port: dns.port);
+    expect(await find('internal.example.com'), '127.0.0.1');
+    expect(await find('unknown.example.com'), isNull);
+  });
 
-    test('online app: refuses when Maximo cannot be found', () async {
-      await expectLater(
-        checkNetwork(FakeDevice(), makeApp(onlineApp), pause: Duration.zero),
-        blocked('cannot be found'),
-      );
-    });
+  test('only a command that adb never sent is repeated', () {
+    expect(adbWasBusy('* daemon still not running'), isTrue);
+    expect(adbWasBusy('adb.exe: device offline'), isFalse);
+    expect(adbWasBusy('Failure [INSTALL_FAILED]'), isFalse);
   });
 
   test('start waits until free memory stays high', () async {
@@ -99,28 +98,6 @@ void main() {
     expect(await reads([900]), 3);
     expect(await reads([80, 900, 80, 900]), 6);
     expect(await reads([80]), 8);
-  });
-
-  group('DNS filter', () {
-    test('reads the name and refuses malformed packets', () {
-      expect(readQuestion(question('Dev.A.com'))!.name, 'dev.a.com');
-      expect(readQuestion(Uint8List.fromList([1, 2, 3])), isNull);
-      expect(readQuestion(question('a.com').sublist(0, 15)), isNull);
-    });
-    test('says a blocked name does not exist', () {
-      final q = question('evil.com');
-      final r = buildReply(q, readQuestion(q)!.end, false, []);
-      expect(r[3] & 0x0f, 3);
-      expect(r[7], 0);
-    });
-    test('answers an allowed name with its address', () {
-      final q = question('dev.a.com');
-      final r = buildReply(q, readQuestion(q)!.end, true, [
-        InternetAddress('10.1.2.3'),
-      ]);
-      expect(r[3] & 0x0f, 0);
-      expect(r.sublist(r.length - 4), [10, 1, 2, 3]);
-    });
   });
 
   group('Maximo', () {
@@ -151,7 +128,7 @@ void main() {
         '    order_by: -ticketid\n    match: {text: "\${MARKER}"}\n'
         '    expect: {phone: "05"}\n    during_run: [made]\n';
     Verify verify() => Scenario.load(
-      makeApp(onlineApp, {'a.yaml': rule, 'a.flow.yaml': r'${MARKER}'}),
+      makeApp(files: {'a.yaml': rule, 'a.flow.yaml': r'${MARKER}'}),
       'a',
     ).verify.single;
 
@@ -161,6 +138,23 @@ void main() {
       expect((status, body['echo']), (200, '<redacted>'));
       expect(seen.single.method, 'GET');
       expect(seen.single.uri.path, '/maximo/api/os/mxapisr');
+    });
+
+    test('uses API_KEY when filled in, otherwise the login', () async {
+      answer = (r) => r.response.write('{}');
+      final env =
+          'SERVER_URL=http://127.0.0.1:${server.port}/maximo\n'
+          'USERNAME=u\nPASSWORD=p\n';
+      for (final text in [env, '${env}API_KEY=k\n']) {
+        final m = Maximo.forApp(makeApp(env: text));
+        addTearDown(m.close);
+        await m.get('whoami');
+      }
+      expect(seen[0].uri.path, '/maximo/api/whoami');
+      expect(seen[0].headers.value('maxauth'), 'dTpw');
+      expect(seen[0].headers.value('apikey'), isNull);
+      expect(seen[1].headers.value('apikey'), 'k');
+      expect(seen[1].headers.value('maxauth'), isNull);
     });
 
     test('does not follow a redirect with the key', () async {
@@ -200,6 +194,21 @@ void main() {
       expect(judge(v, [], values, at, at).values, everyElement(isFalse));
     });
 
+    test('a refused sign-in says what to check in .env', () async {
+      answer = (r) => r.response.statusCode = 401;
+      const values = {'MARKER': 'x'};
+      await expectLater(
+        maximo.find(verify(), values),
+        blocked('check API_KEY in .env'),
+      );
+      final m = Maximo(maximo.base, 'dTpw', header: 'maxauth');
+      addTearDown(m.close);
+      await expectLater(
+        m.find(verify(), values),
+        blocked('check USERNAME and PASSWORD in .env'),
+      );
+    });
+
     test('an error answer is blocked, not an empty result', () async {
       answer = (r) => r.response
         ..statusCode = 400
@@ -208,6 +217,58 @@ void main() {
         maximo.find(verify(), const {'MARKER': 'x'}),
         blocked('400'),
       );
+    });
+  });
+
+  group('two emulators', () {
+    late List<Slot> pair;
+    late Directory folder;
+    setUp(() {
+      folder = Directory.systemTemp.createTempSync('mxp_slots');
+      pair = [Slot(1, folder.path), Slot(2, folder.path)];
+    });
+    tearDown(() => folder.deleteSync(recursive: true));
+    AppConfig named(String n) => makeApp(yaml: demoApp.replaceFirst('demo', n));
+
+    test('share no device, address, port or file', () {
+      for (final part in <Object Function(Slot)>[
+        (s) => s.serial,
+        (s) => s.maestroPort,
+        (s) => s.stateFile.path,
+        (s) => s.lock.path,
+      ]) {
+        expect(part(pair[0]), isNot(part(pair[1])));
+      }
+    });
+
+    test('two apps get one each, and a third is told what to stop', () {
+      expect(claim(named('a'), {}, from: pair), pair[0]);
+      expect(claim(named('b'), {}, from: pair), pair[1]);
+      expect(
+        () => claim(named('c'), {}, from: pair),
+        throwsA(
+          isA<Blocked>().having(
+            (e) => 'maxprobe stop --app'.allMatches(e.message).length,
+            'stop commands',
+            2,
+          ),
+        ),
+      );
+      expect(pair[0].state!['app'], 'a');
+    });
+
+    test('an old record is reused, but never a running emulator', () {
+      claim(named('a'), {}, from: pair);
+      pair[0].stateFile.setLastModifiedSync(
+        DateTime.now().subtract(const Duration(hours: 1)),
+      );
+      final running = {pair[0].serial};
+      expect(claim(named('b'), running, from: pair), pair[1]);
+      expect(claim(named('c'), {}, from: pair), pair[0]);
+    });
+
+    test('an app cannot use an emulator started for another', () async {
+      expect(() => deviceFor(named('nobody')), blocked('no emulator'));
     });
   });
 
@@ -253,38 +314,37 @@ void main() {
       expect(() => parseQuery(['nope']), throwsFormatException);
     });
 
-    test('init makes an app that is valid and offline', () async {
+    test('init makes a valid app with an .env that Git ignores', () async {
       final d = Directory.systemTemp.createTempSync('mxp_init');
       addTearDown(() => d.deleteSync(recursive: true));
       final args = ['--app', d.path];
-      final code = await runCli([
+      final create = [
         ...['init', '--name', 'demo', '--package', 'com.demo'],
         ...args,
-      ]);
-      expect(code, 0);
-      expect(AppConfig.find(d.path).online, isFalse);
+      ];
+      File file(String n) => File(p.join(d.path, '.maxprobe', n));
+      expect(await runCli(['init', ...args]), 2);
+      expect(await runCli(create), 0);
       expect(await runCli(['list', ...args]), 0);
-      // A second init must not overwrite anything.
-      expect(
-        await runCli([
-          ...['init', '--name', 'x', '--package', 'y'],
-          ...args,
-        ]),
-        2,
-      );
-    });
+      final env = file('.env').readAsStringSync();
+      for (final n in ['SERVER_URL=', 'USERNAME=', 'PASSWORD=']) {
+        expect(env.split('\n'), contains(n));
+      }
+      expect(file('.gitignore').readAsLinesSync(), contains('.env'));
 
-    test('a writing scenario is refused without --allow-writes', () async {
-      final app = makeApp(onlineApp, {
-        'a.yaml':
-            'description: d\nwrites_data: true\nverify:\n  - object: o\n'
-            '    order_by: -id\n    match: {t: "\${MARKER}"}\n',
-        'a.flow.yaml': r'${MARKER}',
-      });
-      final code = await runCli([
-        ...['run', 'a', '--apk', 'none.apk', '--app', app.dir.parent.path],
-      ]);
-      expect(code, 2);
+      // Running it again must not overwrite anything.
+      file('.env').writeAsStringSync('mine');
+      expect(await runCli(create), 2);
+      expect(file('.env').readAsStringSync(), 'mine');
+
+      // A teammate who cloned the app gets only the missing .env.
+      file('.env').deleteSync();
+      file('.gitignore').writeAsStringSync('runs/');
+      file('app.yaml').writeAsStringSync('name: kept\npackage: c\n');
+      expect(await runCli(['init', ...args]), 0);
+      expect(file('.env').readAsStringSync(), env);
+      expect(file('.gitignore').readAsLinesSync(), ['runs/', '.env']);
+      expect(AppConfig.find(d.path).name, 'kept');
     });
   });
 

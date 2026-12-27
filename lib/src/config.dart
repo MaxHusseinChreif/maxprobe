@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -12,17 +13,6 @@ final String home =
       Platform.environment['USERPROFILE'] ?? Platform.environment['HOME']!,
       '.maxprobe',
     );
-
-final _production = RegExp('prod|prd', caseSensitive: false);
-final _testLabel = RegExp(
-  r'(^|[.-])(dev|test|uat|qa|sit|staging|sandbox)([.-]|$)',
-  caseSensitive: false,
-);
-final _hostname = RegExp(r'^(?=.*[a-z])[a-z0-9-]+(\.[a-z0-9-]+)+$');
-
-bool looksLikeProduction(String host) => _production.hasMatch(host);
-bool looksLikeTestServer(String host) =>
-    _testLabel.hasMatch(host) && !looksLikeProduction(host);
 
 Map<String, Object?> _map(Object? v, String where) {
   if (v is! Map) throw Blocked('$where must be a set of key: value lines');
@@ -51,37 +41,81 @@ String _text(Map<String, Object?> m, String key, String where) {
   return v.trim();
 }
 
-/// Whether a Maestro flow has a step that could turn the network on.
-bool turnsNetworkOn(Object? step) => switch (step) {
-  Map() => step.entries.any(
-    (e) =>
-        e.key == 'toggleAirplaneMode' ||
-        (e.key == 'setAirplaneMode' && e.value != 'enabled') ||
-        turnsNetworkOn(e.value),
-  ),
-  List() => step.any(turnsNetworkOn),
-  _ => step == 'toggleAirplaneMode',
-};
-
-/// One flow can run another, so an offline app's flows are all checked.
-void _requireOfflineFlows(Directory scenarios) {
-  for (final f in scenarios.listSync().whereType<File>()) {
-    if (!f.path.endsWith('.flow.yaml')) continue;
-    final name = p.basename(f.path);
-    try {
-      if (loadYamlStream(f.readAsStringSync()).any(turnsNetworkOn)) {
-        throw Blocked('$name: an offline app cannot turn the network on');
-      }
-    } on YamlException catch (e) {
-      throw Blocked('$name: ${e.message}');
-    }
-  }
-}
-
 class KnownIssue {
   KnownIssue(this.id, this.pattern);
   final String id;
   final RegExp pattern;
+}
+
+/// `.maxprobe/.env`: the server and test user this person chose. Git ignores it.
+class Env {
+  Env(this.file, this._values);
+  final File file;
+  final Map<String, String> _values;
+
+  static Env read(File f) =>
+      Env(f, f.existsSync() ? parse(f.readAsStringSync()) : const {});
+
+  /// `NAME=value` lines. Everything after the first = is the value, so a
+  /// password may contain = or #. Quotes around the whole value are optional.
+  static Map<String, String> parse(String text) {
+    final values = <String, String>{};
+    for (final line in text.replaceFirst('\uFEFF', '').split('\n')) {
+      final l = line.trim();
+      final i = l.indexOf('=');
+      if (l.startsWith('#') || i < 1) continue;
+      var v = l.substring(i + 1).trim();
+      if (v.length > 1 && (v[0] == '"' || v[0] == "'") && v.endsWith(v[0])) {
+        v = v.substring(1, v.length - 1);
+      }
+      values[l.substring(0, i).trim()] = v;
+    }
+    return values;
+  }
+
+  String? _get(String name) {
+    final v = _values[name] ?? '';
+    return v.isEmpty ? null : v;
+  }
+
+  String _need(String name) =>
+      _get(name) ??
+      (throw Blocked(
+        file.existsSync()
+            ? 'fill in $name in ${file.path}'
+            : 'missing ${file.path}; create it with: maxprobe init',
+      ));
+
+  /// The server name, or null when no server is filled in.
+  String? get host => _get('SERVER_URL') == null ? null : api.host;
+
+  /// Where Maximo is read: SERVER_URL, plus /api when it isn't there yet.
+  Uri get api {
+    var url = _need('SERVER_URL').replaceAll(RegExp(r'/+$'), '');
+    if (!url.contains('://')) url = 'https://$url';
+    if (!RegExp(r'/(api|oslc)$').hasMatch(url)) url = '$url/api';
+    final u = Uri.tryParse(url);
+    if (u == null || u.host.isEmpty || !u.scheme.startsWith('http')) {
+      throw Blocked('SERVER_URL in ${file.path} is not a web address');
+    }
+    return u;
+  }
+
+  String get username => _need('USERNAME');
+  String get password => _need('PASSWORD');
+
+  /// Only newer Maximo versions need one.
+  String? get apiKey => _get('API_KEY');
+
+  /// What Maximo 7 expects in its maxauth header.
+  String get maxauth => base64Encode(utf8.encode('$username:$password'));
+
+  /// Values that must never appear in saved evidence.
+  List<String> get secrets => [
+    if (_get('PASSWORD') != null) password,
+    if (_get('PASSWORD') != null && _get('USERNAME') != null) maxauth,
+    ?apiKey,
+  ];
 }
 
 /// `.maxprobe/app.yaml`, stored in the app's own repository.
@@ -90,23 +124,21 @@ class AppConfig {
     required this.dir,
     required this.name,
     required this.package,
-    required this.online,
-    required this.allowedHosts,
-    required this.maximoBase,
+    required this.env,
     required this.knownIssues,
   });
 
   final Directory dir;
   final String name;
   final String package;
-  final bool online;
-  final List<String> allowedHosts;
-  final Uri? maximoBase;
+
+  /// This person's server and test user.
+  final Env env;
   final List<KnownIssue> knownIssues;
 
   /// Finds `.maxprobe` in [start] or the closest parent folder.
   static AppConfig find(String start) {
-    var d = Directory(start).absolute;
+    var d = Directory(p.normalize(p.absolute(start)));
     while (true) {
       final c = Directory(p.join(d.path, '.maxprobe'));
       if (File(p.join(c.path, 'app.yaml')).existsSync()) return load(c);
@@ -122,60 +154,16 @@ class AppConfig {
 
   static AppConfig load(Directory dir) {
     final m = readYaml(File(p.join(dir.path, 'app.yaml')));
-    _onlyKeys(m, {
-      'name',
-      'package',
-      'network',
-      'allowed_hosts',
-      'maximo',
-      'known_issues',
-    }, 'app.yaml');
-    final network = _text(m, 'network', 'app.yaml');
-    if (network != 'offline' && network != 'allowlist') {
-      throw Blocked('app.yaml: network must be offline or allowlist');
-    }
-    final hosts = [
-      for (final h in (m['allowed_hosts'] as List?) ?? const []) '$h',
-    ];
-    for (final h in hosts) {
-      if (!_hostname.hasMatch(h)) {
-        throw Blocked('app.yaml: "$h" is not a plain lowercase server name');
-      }
-      if (looksLikeProduction(h)) {
-        throw Blocked('app.yaml: "$h" looks like production');
-      }
-    }
-    Uri? base;
-    if (m['maximo'] != null) {
-      final mx = _map(m['maximo'], 'app.yaml: maximo');
-      _onlyKeys(mx, {'base'}, 'app.yaml: maximo');
-      base = Uri.tryParse(_text(mx, 'base', 'app.yaml: maximo'));
-      if (base == null || base.scheme != 'https' || base.userInfo.isNotEmpty) {
-        throw Blocked('app.yaml: maximo base must be a plain https address');
-      }
-      if (!hosts.contains(base.host)) {
-        throw Blocked('app.yaml: ${base.host} is not in allowed_hosts');
-      }
-      if (!looksLikeTestServer(base.host)) {
-        throw Blocked(
-          'app.yaml: ${base.host} has no dev, test, uat, qa, sit, staging or '
-          'sandbox label, so it is not treated as a test server',
-        );
-      }
-    }
-    if (network == 'offline' && (hosts.isNotEmpty || base != null)) {
-      throw Blocked('app.yaml: an offline app cannot list servers');
-    }
-    if (network == 'allowlist' && base == null) {
-      throw Blocked('app.yaml: an allowlist app needs maximo base');
+    _onlyKeys(m, {'name', 'package', 'known_issues'}, 'app.yaml');
+    final name = _text(m, 'name', 'app.yaml');
+    if (!RegExp(r'^[a-z0-9-]+$').hasMatch(name)) {
+      throw Blocked('app.yaml: name uses lowercase letters, digits and dashes');
     }
     return AppConfig._(
       dir: dir,
-      name: _text(m, 'name', 'app.yaml'),
+      name: name,
       package: _text(m, 'package', 'app.yaml'),
-      online: network == 'allowlist',
-      allowedHosts: hosts,
-      maximoBase: base,
+      env: Env.read(File(p.join(dir.path, '.env'))),
       knownIssues: [
         for (final k in (m['known_issues'] as List?) ?? const [])
           KnownIssue(
@@ -225,6 +213,7 @@ class Scenario {
     this.flow,
     this.login,
     this.writesData,
+    this.offline,
     this.mustFail,
     this.inputs,
     this.verify,
@@ -235,6 +224,9 @@ class Scenario {
   final File flow;
   final bool login;
   final bool writesData;
+
+  /// Runs without a network from the start.
+  final bool offline;
   final bool mustFail;
   final Map<String, String> inputs;
   final List<Verify> verify;
@@ -249,6 +241,7 @@ class Scenario {
       'description',
       'login',
       'writes_data',
+      'offline',
       'must_fail',
       'inputs',
       'verify',
@@ -306,21 +299,12 @@ class Scenario {
       flow,
       flag('login'),
       flag('writes_data'),
+      flag('offline'),
       flag('must_fail'),
       inputs,
       verify,
     );
     final steps = flow.readAsStringSync();
-    if (!app.online && (s.login || s.writesData || verify.isNotEmpty)) {
-      throw Blocked('$where: an offline app cannot log in, write or verify');
-    }
-    if (!app.online) _requireOfflineFlows(flow.parent);
-    if (s.writesData && !steps.contains(r'${MARKER}')) {
-      throw Blocked('$where: a scenario that writes must type \${MARKER}');
-    }
-    if (s.writesData && verify.isEmpty) {
-      throw Blocked('$where: a scenario that writes must verify the result');
-    }
     if (!s.login && steps.contains(r'${PASSWORD}')) {
       throw Blocked('$where: the flow uses a password, so set login: true');
     }
@@ -335,35 +319,3 @@ String expand(String text, Map<String, String> values) =>
       if (v == null) throw Blocked('no value for \${${m[1]}}');
       return v;
     });
-
-/// Settings for one app from `~/.maxprobe/config.yaml`; variables win.
-class LocalSettings {
-  LocalSettings(this.keyFile, this.user, this.password);
-  final String? keyFile;
-  final String? user;
-  final String? password;
-
-  static LocalSettings forApp(String app) {
-    final env = Platform.environment;
-    final f = File(p.join(home, 'config.yaml'));
-    var mine = <String, Object?>{};
-    if (f.existsSync()) {
-      final apps = readYaml(f)['apps'];
-      if (apps is Map && apps[app] != null) {
-        mine = _map(apps[app], '${f.path}: $app');
-        if (mine.containsKey('password')) {
-          throw Blocked(
-            '${f.path}: remove the password; use the MAXPROBE_PASSWORD '
-            'variable',
-          );
-        }
-        _onlyKeys(mine, {'maximo_key_file', 'user'}, f.path);
-      }
-    }
-    return LocalSettings(
-      env['MAXPROBE_MAXIMO_KEY_FILE'] ?? mine['maximo_key_file'] as String?,
-      env['MAXPROBE_USER'] ?? mine['user'] as String?,
-      env['MAXPROBE_PASSWORD'],
-    );
-  }
-}

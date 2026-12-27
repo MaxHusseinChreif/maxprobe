@@ -7,7 +7,6 @@ import 'package:path/path.dart' as p;
 import 'apk.dart';
 import 'config.dart';
 import 'device.dart';
-import 'dns_filter.dart';
 import 'maximo.dart';
 import 'runner.dart';
 import 'sdk.dart';
@@ -23,14 +22,15 @@ This PC
   skill                         teach Claude Code and Codex to use maxprobe
 
 An app (run inside its folder, or add --app <folder>)
-  init --name N --package P     create .maxprobe/ with a first scenario
+  init --name N --package P     create .maxprobe/ and its .env file
+  init                          add your own .env to an app that has .maxprobe/
   list                          show and check the saved scenarios
   start | stop                  start or stop the emulator for this app
-  run <scenario> --apk <file>   run a scenario; --allow-writes if it saves data
+  run <scenario> --apk <file>   run a scenario
   check-apk <file> [--release]  check an APK without a device
 
-Exploring
-  open --apk <file>             install and start the app
+Exploring (inside the app's folder too)
+  open --apk <file> [--offline] install and start the app
   screen                        list what is on screen
   tap <label>                   press something, then list the screen
   maximo <path> [name=value]... read from Maximo
@@ -39,18 +39,13 @@ Exit codes: 0 passed, 1 failed, 2 could not run.
 ''';
 
 Future<int> runCli(List<String> args) async {
-  if (args.isNotEmpty && args.first == '_dns') {
-    exitWhenStopped();
-    await serveDns(dnsLog.path, args.skip(1).toSet());
-    return 0;
-  }
   final parser = ArgParser()
     ..addOption('app')
     ..addOption('apk')
     ..addOption('name')
     ..addOption('package')
     ..addFlag('release', negatable: false)
-    ..addFlag('allow-writes', negatable: false)
+    ..addFlag('offline', negatable: false)
     ..addFlag('help', abbr: 'h', negatable: false);
   try {
     final o = parser.parse(args);
@@ -89,10 +84,10 @@ Future<int> _command(String cmd, List<String> rest, ArgResults o) async {
     case 'skill':
       return _installSkill();
     case 'init':
-      return _init(o.option('app') ?? '.', need('name'), need('package'));
+      return _init(o.option('app') ?? '.', need);
     case 'list':
       final a = app();
-      print('${a.name}: ${a.online ? 'online, test servers only' : 'offline'}');
+      print('${a.name}: ${a.env.host ?? 'no server filled in'}');
       var bad = false;
       for (final n in a.scenarioNames()) {
         try {
@@ -107,13 +102,12 @@ Future<int> _command(String cmd, List<String> rest, ArgResults o) async {
     case 'start':
       return startDevice(app());
     case 'stop':
-      return stopDevice();
+      return stopDevice(app());
     case 'run':
       return runScenario(
         app(),
         arg('a scenario name'),
         apk: File(need('apk')).absolute.path,
-        allowWrites: o.flag('allow-writes'),
       );
     case 'check-apk':
       return checkApk(arg('an APK file'), release: o.flag('release'));
@@ -123,8 +117,9 @@ Future<int> _command(String cmd, List<String> rest, ArgResults o) async {
       if (await apkPackage(apk) != a.package) {
         throw Blocked('this APK is not ${a.package}');
       }
-      final d = Device();
-      await guard(d, a);
+      final d = deviceFor(a);
+      await d.mustBeRunning();
+      await setNetwork(d, on: !o.flag('offline'), host: a.env.host);
       await d.adb(['install', '-r', apk], seconds: 180);
       await d.sh(
         'monkey -p ${a.package} -c android.intent.category.LAUNCHER 1',
@@ -132,9 +127,9 @@ Future<int> _command(String cmd, List<String> rest, ArgResults o) async {
       await Future<void>.delayed(const Duration(seconds: 8));
       return _screen(d);
     case 'screen':
-      return _screen(Device());
+      return _screen(deviceFor(app()));
     case 'tap':
-      final d = Device();
+      final d = deviceFor(app());
       final label = arg('a label');
       final n = matchNode(parseScreen(await d.screenXml()), label);
       if (n == null) throw Failed('"$label" is not on screen');
@@ -143,7 +138,7 @@ Future<int> _command(String cmd, List<String> rest, ArgResults o) async {
       return _screen(d);
     case 'maximo':
       final a = app();
-      final m = Maximo.forApp(a, LocalSettings.forApp(a.name));
+      final m = Maximo.forApp(a);
       try {
         final (status, body) = await m.get(arg('a path such as os/mxapisr'), {
           'lean': '1',
@@ -151,6 +146,7 @@ Future<int> _command(String cmd, List<String> rest, ArgResults o) async {
         });
         final text = const JsonEncoder.withIndent(' ').convert(body);
         print('$status ${text.length > 8000 ? text.substring(0, 8000) : text}');
+        if (status == 401 || status == 403) throw Blocked(m.refused(status));
         return status == 200 ? 0 : 1;
       } finally {
         m.close();
@@ -179,15 +175,30 @@ Future<int> _screen(Device d) async {
   return 0;
 }
 
-int _init(String folder, String name, String package) {
-  final d = Directory(p.join(folder, '.maxprobe'));
-  if (d.existsSync()) throw Blocked('${d.path} already exists');
+int _init(String folder, String Function(String) need) {
+  final d = Directory(p.normalize(p.absolute(folder, '.maxprobe')));
+  final env = File(p.join(d.path, '.env'));
+  final ignore = File(p.join(d.path, '.gitignore'));
+  if (File(p.join(d.path, 'app.yaml')).existsSync()) {
+    if (env.existsSync()) throw Blocked('${env.path} already exists');
+    // The password must never reach Git, also in apps set up before .env.
+    final lines = ignore.existsSync() ? ignore.readAsLinesSync() : <String>[];
+    if (!lines.contains('.env')) {
+      ignore.writeAsStringSync('${[...lines, '.env'].join('\n')}\n');
+    }
+    env.writeAsStringSync(envFile);
+    print('created ${env.path}\nnext: fill it in');
+    return 0;
+  }
+  final name = need('name');
+  final package = need('package');
   if (!RegExp(r'^[a-z0-9-]+$').hasMatch(name)) {
     throw FormatException('use lowercase letters, digits and dashes in --name');
   }
   final files = {
     'app.yaml': appYaml(name, package),
-    '.gitignore': 'runs/\n',
+    '.gitignore': 'runs/\n.env\n',
+    '.env': envFile,
     'scenarios/first-launch.yaml': firstScenario,
     'scenarios/first-launch.flow.yaml': firstFlow(package),
   };
@@ -196,7 +207,10 @@ int _init(String folder, String name, String package) {
       ..createSync(recursive: true)
       ..writeAsStringSync(f.value);
   }
-  print('created ${d.path}\nnext: edit app.yaml and scenarios/first-launch');
+  print(
+    'created ${d.path}\nnext: fill in ${env.path}, then edit '
+    'scenarios/first-launch',
+  );
   return 0;
 }
 
