@@ -28,7 +28,7 @@ maxprobe stop
 
 Or ask your agent: "Use maxprobe to test this APK."
 
-The APK must include x86_64: `flutter build apk --release --target-platform android-arm64,android-x64`. On a PC with 16 GB of memory, don't build while the emulator is running.
+The APK must include x86_64: `flutter build apk --release --target-platform android-arm64,android-x64`. The emulator uses 4 GB of memory, so on a PC with 16 GB don't build while it is running. `start` takes about three minutes, because it waits until Android has settled.
 
 | Result | Exit code | Meaning |
 |---|---|---|
@@ -68,7 +68,7 @@ This creates `.maxprobe/` in the app's folder. Commit it to the app's repository
 
 ## Safety
 
-- An `offline` app runs only when the emulator has no network.
+- An `offline` app runs only when the emulator has no network. Scenarios that turn it on are refused, no server name can be found even if something else does, and the network is checked again after each run.
 - An `allowlist` app can look up only the servers in its `app.yaml`. Its Maximo server must have a label such as `dev`, `test` or `uat` in its name, and any name that looks like production is refused.
 - No password is typed until the app has asked for the approved Maximo server.
 - maxprobe itself only reads from Maximo. Scenarios that save data through the app need `--allow-writes`.

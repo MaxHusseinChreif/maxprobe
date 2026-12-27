@@ -27,6 +27,19 @@ class FakeDevice extends Device {
   Future<bool> resolves(String name) async => names.contains(name);
 }
 
+/// Reports each amount of free memory in turn, then keeps the last one.
+class MemoryDevice extends Device {
+  MemoryDevice(this.freeMb);
+  final List<int> freeMb;
+  int reads = 0;
+  @override
+  Future<String> sh(String cmd, {bool check = true}) async {
+    final mb = freeMb[reads < freeMb.length ? reads : freeMb.length - 1];
+    reads++;
+    return 'MemTotal: 4008384 kB\nMemFree:   ${mb * 1024} kB\n';
+  }
+}
+
 Uint8List question(String name, {int type = 1}) => Uint8List.fromList([
   ...[7, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0],
   for (final l in name.split('.')) ...[l.length, ...l.codeUnits],
@@ -47,6 +60,17 @@ void main() {
       expect(d.airplaneOn, isTrue);
     });
 
+    test('offline app: a run that ends with a network is refused', () async {
+      final d = FakeDevice();
+      await expectLater(
+        checkStillOffline(d, makeApp(offlineApp)),
+        blocked('turned on during'),
+      );
+      expect(d.airplaneOn, isTrue);
+      await checkStillOffline(d, makeApp(offlineApp));
+      await checkStillOffline(FakeDevice(), makeApp(onlineApp));
+    });
+
     test('online app: refuses when other servers can be found', () async {
       final d = FakeDevice(names: {host, 'example.com'});
       await expectLater(
@@ -63,6 +87,18 @@ void main() {
         blocked('cannot be found'),
       );
     });
+  });
+
+  test('start waits until free memory stays high', () async {
+    Future<int> reads(List<int> freeMb) async {
+      final d = MemoryDevice(freeMb);
+      await waitUntilSettled(d, pause: Duration.zero, tries: 8);
+      return d.reads;
+    }
+
+    expect(await reads([900]), 3);
+    expect(await reads([80, 900, 80, 900]), 6);
+    expect(await reads([80]), 8);
   });
 
   group('DNS filter', () {

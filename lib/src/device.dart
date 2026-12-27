@@ -167,27 +167,28 @@ Future<int> startDevice(AppConfig app) async {
   _stateFile.writeAsStringSync(
     jsonEncode({'app': app.name, 'hosts': app.allowedHosts}),
   );
-  if (app.online) {
-    dnsLog.writeAsStringSync('');
-    final me = _self();
-    await Process.start(me.first, [
-      ...me.skip(1),
-      '_dns',
-      ...app.allowedHosts,
-    ], mode: ProcessStartMode.detached);
-    for (var i = 0; !dnsLog.readAsStringSync().contains('ready'); i++) {
-      if (i > 40) {
-        _stateFile.deleteSync();
-        throw Blocked('the network filter did not start; is port 53 in use?');
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+  // An offline app gets the filter too, with no servers allowed. It then finds
+  // nothing even if something turns the network on.
+  dnsLog.writeAsStringSync('');
+  final me = _self();
+  await Process.start(me.first, [
+    ...me.skip(1),
+    '_dns',
+    ...app.allowedHosts,
+  ], mode: ProcessStartMode.detached);
+  for (var i = 0; !dnsLog.readAsStringSync().contains('ready'); i++) {
+    if (i > 40) {
+      _stateFile.deleteSync();
+      throw Blocked('the network filter did not start; is port 53 in use?');
     }
+    await Future<void>.delayed(const Duration(milliseconds: 250));
   }
   await Process.start(emulatorPath, [
     ...['-avd', avdName, '-read-only', '-no-snapshot', '-no-window'],
     ...['-no-audio', '-no-boot-anim', '-gpu', 'swiftshader_indirect'],
-    ...['-memory', '2048', '-port', serial.split('-').last],
-    if (app.online) ...['-dns-server', '127.0.0.1'],
+    // The emulator raises anything lower to 4 GB for this Android version.
+    ...['-memory', '4096', '-port', serial.split('-').last],
+    ...['-dns-server', '127.0.0.1'],
   ], mode: ProcessStartMode.detached);
   print('starting the emulator; this can take a few minutes');
   final d = Device();
@@ -196,6 +197,7 @@ Future<int> startDevice(AppConfig app) async {
     try {
       if (await d.sh('getprop sys.boot_completed', check: false) == '1') {
         await d.airplane(true);
+        await waitUntilSettled(d);
         print('ready, network off');
         return 0;
       }
@@ -205,6 +207,25 @@ Future<int> startDevice(AppConfig app) async {
     await Future<void>.delayed(const Duration(seconds: 2));
   }
   throw Blocked('the emulator did not start; close other programs and retry');
+}
+
+/// After a boot, Google's apps all start at once and use up the memory. Android
+/// then kills other apps, sometimes Maestro's helper, so tests wait it out.
+Future<void> waitUntilSettled(
+  Device d, {
+  Duration pause = const Duration(seconds: 5),
+  int tries = 48,
+}) async {
+  print('Android is up; waiting for its own apps to finish starting');
+  for (var i = 0, calm = 0; i < tries; i++) {
+    final info = await d.sh('cat /proc/meminfo', check: false);
+    final free = RegExp(r'MemFree:\s+(\d+) kB').firstMatch(info);
+    final enough = free != null && int.parse(free[1]!) > 500 * 1024;
+    calm = enough ? calm + 1 : 0;
+    if (calm == 3) return;
+    await Future<void>.delayed(pause);
+  }
+  print('the emulator is still short of memory, so a test may be BLOCKED');
 }
 
 Future<int> stopDevice() async {
@@ -239,6 +260,13 @@ Future<void> guard(Device d, AppConfig app) async {
     );
   }
   await checkNetwork(d, app);
+}
+
+/// An offline run counts only if the network was still off when it ended.
+Future<void> checkStillOffline(Device d, AppConfig app) async {
+  if (app.online || await d.airplane()) return;
+  await d.airplane(true);
+  throw Blocked('the network was turned on during an offline test');
 }
 
 /// The network half of [guard].
