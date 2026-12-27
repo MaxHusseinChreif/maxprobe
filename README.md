@@ -15,9 +15,29 @@ maxprobe setup
 
 To teach Claude Code and Codex to use it, run `maxprobe skill` once. It adds a skill to `.claude` and `.agents` in your user folder.
 
-## Test an app
+## Set up an app
 
 From the app's folder:
+
+```
+maxprobe init --name my-app --package com.example.app
+```
+
+This creates `.maxprobe/` with a first scenario and an `.env` file. Fill in the `.env`:
+
+```
+SERVER_URL=https://maximo.example.com/maximo
+USERNAME=...
+PASSWORD=...
+```
+
+Any server works. If your Maximo version needs an API key, add `API_KEY=...` too.
+
+Commit `.maxprobe/` to the app's repository. Git ignores the `.env`, so everyone has their own. If the app already has `.maxprobe/`, run `maxprobe init` on its own to get your `.env`. To add tests, see [Writing scenarios](docs/scenarios.md).
+
+**The app connects to the server built into its APK, not to `SERVER_URL`.** The `.env` gives the login that is typed into the app and the server where results are checked, so use the same server as the APK.
+
+## Test an app
 
 ```
 maxprobe list
@@ -39,41 +59,9 @@ The APK must include x86_64: `flutter build apk --release --target-platform andr
 
 Evidence is saved in `.maxprobe/runs/`, which Git ignores. Screenshots can show client data, so take care when sharing them.
 
-## Your settings
+## Two projects at once
 
-These stay on your PC. Create `.maxprobe/config.yaml` in your user folder:
-
-```yaml
-apps:
-  my-app:
-    maximo_key_file: C:/path/to/key.txt   # the file holds only the key
-    user: TESTUSER
-```
-
-Set the password in the terminal you test from:
-
-```powershell
-$env:MAXPROBE_PASSWORD = Read-Host "Password"
-```
-
-Start Claude Code or Codex from that same terminal so it can log in without the password being in the chat.
-
-## Add an app
-
-```
-maxprobe init --name my-app --package com.example.app
-```
-
-This creates `.maxprobe/` in the app's folder. Commit it to the app's repository. See [Writing scenarios](docs/scenarios.md).
-
-## Safety
-
-- An `offline` app runs only when the emulator has no network. Scenarios that turn it on are refused, no server name can be found even if something else does, and the network is checked again after each run.
-- An `allowlist` app can look up only the servers in its `app.yaml`. Its Maximo server must have a label such as `dev`, `test` or `uat` in its name, and any name that looks like production is refused.
-- No password is typed until the app has asked for the approved Maximo server.
-- maxprobe itself only reads from Maximo. Scenarios that save data through the app need `--allow-writes`.
-
-The allowlist works on server names. An app built to use a bare IP address would get past it, so check for that before adding an app.
+Each project has its own `.env` and its own emulator, up to two at a time. `start`, `run` and `stop` only touch the emulator of the app you are in. Each emulator uses about 4 GB of memory, so on a PC with 16 GB close what you don't need. Starting two together takes about five minutes.
 
 ## Limits
 

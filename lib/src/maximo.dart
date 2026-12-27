@@ -8,34 +8,35 @@ import 'verdict.dart';
 
 /// Reads Maximo to check results. It has no method that can change data.
 class Maximo {
-  Maximo(this.base, this._key, {HttpClient? client})
+  Maximo(this.base, this._key, {this.header = 'apikey', HttpClient? client})
     : _client = client ?? HttpClient() {
     _client.connectionTimeout = const Duration(seconds: 15);
     // Certificates are always checked and the PC's proxy is not used.
     _client.findProxy = (_) => 'DIRECT';
   }
 
-  factory Maximo.forApp(AppConfig app, LocalSettings local) {
-    final path = local.keyFile;
-    if (app.maximoBase == null) throw Blocked('${app.name} has no Maximo');
-    if (path == null) {
-      throw Blocked(
-        'no Maximo key file set for ${app.name}; see "Your settings" in the '
-        'README',
-      );
-    }
-    final f = File(path);
-    if (!f.existsSync()) throw Blocked('Maximo key file not found: $path');
-    final key = f.readAsStringSync().replaceFirst('\uFEFF', '').trim();
-    if (key.isEmpty || key.contains(RegExp(r'\s'))) {
-      throw Blocked('the Maximo key file must hold only the key');
-    }
-    return Maximo(app.maximoBase!, key);
+  /// Uses API_KEY when it is filled in, otherwise the test user.
+  static Maximo forApp(AppConfig app) {
+    final env = app.env;
+    final key = env.apiKey;
+    return key != null
+        ? Maximo(env.api, key)
+        : Maximo(env.api, env.maxauth, header: 'maxauth');
   }
 
   final Uri base;
   final String _key;
+
+  /// `apikey`, or `maxauth` for Maximo 7.
+  final String header;
   final HttpClient _client;
+
+  /// Says which sign-in was used, because the person chooses it in `.env`.
+  String refused(int status) => header == 'apikey'
+      ? 'Maximo refused the API key ($status); check API_KEY in .env, and that '
+            'its user may read this data'
+      : 'Maximo refused the login ($status); check USERNAME and PASSWORD in '
+            '.env. Maximo 9 needs an API_KEY there too';
 
   void close() => _client.close(force: true);
 
@@ -64,7 +65,7 @@ class Maximo {
     final req = await _client.getUrl(uri);
     req.followRedirects = false;
     req.headers
-      ..set('apikey', _key)
+      ..set(header, _key)
       ..set('Accept', 'application/json');
     final res = await req.close();
     final text = (await res.transform(utf8.decoder).join()).replaceAll(
@@ -94,6 +95,7 @@ class Maximo {
       'oslc.orderBy': v.orderBy,
       'oslc.pageSize': '50',
     });
+    if (status == 401 || status == 403) throw Blocked(refused(status));
     final rows = body['member'];
     if (status != 200 || rows is! List) {
       throw Blocked('Maximo returned $status for ${v.object}');

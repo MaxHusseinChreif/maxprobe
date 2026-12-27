@@ -4,129 +4,71 @@ import 'package:test/test.dart';
 import 'helpers.dart';
 
 void main() {
-  group('app.yaml', () {
-    test('accepts offline and test-server apps', () {
-      expect(makeApp(offlineApp).online, isFalse);
-      expect(makeApp(onlineApp).maximoBase!.host, 'dev.maximo.example.com');
+  group('.env', () {
+    Env env(String text) => makeApp(env: text).env;
+
+    test('any server can be used, with or without https and /api', () {
+      for (final (url, api) in [
+        (
+          'https://prod.example.com/maximo',
+          'https://prod.example.com/maximo/api',
+        ),
+        ('maximo.example.com/maximo/', 'https://maximo.example.com/maximo/api'),
+        ('http://10.0.0.5:9080/maximo/api', 'http://10.0.0.5:9080/maximo/api'),
+        (
+          'https://m.example.com/maximo/oslc',
+          'https://m.example.com/maximo/oslc',
+        ),
+      ]) {
+        expect('${env('SERVER_URL=$url').api}', api);
+      }
+      expect(() => env('SERVER_URL=ftp://a.com').api, blocked('web address'));
     });
 
-    String online(String host, {String? base}) =>
-        'name: d\npackage: c\nnetwork: allowlist\nallowed_hosts: ["$host"]\n'
-        'maximo: {base: "${base ?? 'https://$host/maximo/api'}"}\n';
-
-    test('refuses production-looking servers', () {
-      for (final h in ['maxprod.example.com', 'dev.masprd.example.com']) {
-        expect(() => makeApp(online(h)), blocked('looks like production'));
+    test('a password is kept exactly', () {
+      for (final (line, value) in [
+        ('PASSWORD=a=b#c "d', 'a=b#c "d'),
+        ('PASSWORD = "with space "', 'with space '),
+        ('\uFEFFPASSWORD=كلمة\r\n', 'كلمة'),
+      ]) {
+        expect(env(line).password, value);
       }
     });
 
-    test('refuses servers without a test label', () {
-      expect(
-        () => makeApp(online('maximo.example.com')),
-        blocked('not treated as a test server'),
-      );
-      // "dev" inside another word is not a label.
-      expect(
-        () => makeApp(online('devices.example.com')),
-        blocked('not treated as a test server'),
-      );
+    test('says which value is missing, or that the file is', () {
+      final empty = env('# note\nSERVER_URL=\nUSERNAME=u\n');
+      expect(empty.host, isNull);
+      expect(() => empty.api, blocked('fill in SERVER_URL'));
+      expect(() => empty.password, blocked('fill in PASSWORD'));
+      final none = makeApp(env: null).env;
+      expect(() => none.username, blocked('maxprobe init'));
+      expect(none.secrets, isEmpty);
     });
 
-    test('refuses IP addresses, http and unlisted Maximo servers', () {
-      expect(() => makeApp(online('10.0.0.5')), blocked('server name'));
-      expect(
-        () => makeApp(online('dev.a.com', base: 'http://dev.a.com/maximo/api')),
-        blocked('https'),
-      );
-      expect(
-        () =>
-            makeApp(online('dev.a.com', base: 'https://dev.b.com/maximo/api')),
-        blocked('not in allowed_hosts'),
-      );
-    });
-
-    test('refuses missing network and unknown settings', () {
-      expect(() => makeApp('name: d\npackage: c\n'), blocked('network'));
-      expect(() => makeApp('${offlineApp}netwrok: x\n'), blocked('netwrok'));
-      expect(
-        () => makeApp('${offlineApp}allowed_hosts: [dev.a.com]\n'),
-        blocked('offline app cannot list servers'),
-      );
+    test('password, maxauth and API key are all hidden from evidence', () {
+      final e = env('USERNAME=u\nPASSWORD=p\nAPI_KEY=k\n');
+      expect(e.secrets, ['p', 'dTpw', 'k']);
     });
   });
 
+  test('app.yaml refuses unknown settings and odd names', () {
+    expect(() => makeApp(yaml: '${demoApp}nme: x\n'), blocked('nme'));
+    expect(
+      () => makeApp(yaml: demoApp.replaceFirst('demo', '../x')),
+      blocked('lowercase letters'),
+    );
+  });
+
   group('scenario', () {
-    const verify =
-        'verify:\n  - object: mxapisr\n    order_by: -ticketid\n'
-        '    match: {description: "\${MARKER}"}\n';
-    AppConfig app(String yaml, String flow, {String config = onlineApp}) =>
-        makeApp(config, {'a.yaml': yaml, 'a.flow.yaml': flow});
+    AppConfig app(String yaml, String flow) =>
+        makeApp(files: {'a.yaml': yaml, 'a.flow.yaml': flow});
 
-    test('a writing scenario needs a marker and a check', () {
-      expect(
-        () => Scenario.load(
-          app('description: d\nwrites_data: true\n$verify', 'x'),
-          'a',
-        ),
-        blocked('MARKER'),
-      );
-      expect(
-        () => Scenario.load(
-          app('description: d\nwrites_data: true\n', r'${MARKER}'),
-          'a',
-        ),
-        blocked('must verify'),
-      );
-      final ok = Scenario.load(
-        app('description: d\nwrites_data: true\n$verify', r'${MARKER}'),
+    test('reads its settings', () {
+      final s = Scenario.load(
+        app('description: d\noffline: true\nwrites_data: true\n', 'x'),
         'a',
       );
-      expect(ok.writesData, isTrue);
-      expect(ok.verify.single.count, 1);
-    });
-
-    test('an offline app cannot log in or write', () {
-      expect(
-        () => Scenario.load(
-          app('description: d\nlogin: true\n', 'x', config: offlineApp),
-          'a',
-        ),
-        blocked('offline app'),
-      );
-    });
-
-    test('an offline app cannot turn the network on', () {
-      for (final step in [
-        '- setAirplaneMode: disabled',
-        r'- setAirplaneMode: ${X}',
-        '- toggleAirplaneMode',
-        '- toggleAirplaneMode:',
-        '- repeat:\n    times: 1\n    commands:\n      - toggleAirplaneMode',
-      ]) {
-        final flow = 'appId: a\n---\n$step\n';
-        final yaml = 'description: d\ninputs: {X: disabled}\n';
-        expect(
-          () => Scenario.load(app(yaml, flow, config: offlineApp), 'a'),
-          blocked('cannot turn the network on'),
-          reason: step,
-        );
-        Scenario.load(app(yaml, flow), 'a');
-        // The step may be in another flow that this one runs.
-        final split = makeApp(offlineApp, {
-          'a.yaml': yaml,
-          'a.flow.yaml': 'appId: a\n---\n- runFlow: b.flow.yaml\n',
-          'b.flow.yaml': flow,
-        });
-        expect(() => Scenario.load(split, 'a'), blocked('b.flow.yaml'));
-      }
-      Scenario.load(
-        app(
-          'description: d\n',
-          'appId: a\n---\n# toggleAirplaneMode\n- setAirplaneMode: enabled\n',
-          config: offlineApp,
-        ),
-        'a',
-      );
+      expect((s.offline, s.writesData, s.login), (true, true, false));
     });
 
     test('a password in the flow needs login: true', () {

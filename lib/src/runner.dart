@@ -98,8 +98,7 @@ import 'verdict.dart';
 String useVariables(String flow, Iterable<String> names) =>
     names.fold(flow, (f, n) => f.replaceAll('\${$n}', '\${MAESTRO_$n}'));
 
-Future<T> _locked<T>(Future<T> Function() body) async {
-  final lock = File(p.join(home, 'run.lock'));
+Future<T> _locked<T>(File lock, Future<T> Function() body) async {
   if (lock.existsSync() &&
       DateTime.now().difference(lock.lastModifiedSync()).inMinutes > 15) {
     lock.deleteSync();
@@ -107,7 +106,7 @@ Future<T> _locked<T>(Future<T> Function() body) async {
   try {
     lock.createSync(exclusive: true);
   } on FileSystemException {
-    throw Blocked('another run is using the emulator');
+    throw Blocked("another run is using this app's emulator");
   }
   try {
     return await body();
@@ -120,26 +119,23 @@ Future<int> runScenario(
   AppConfig app,
   String name, {
   required String apk,
-  required bool allowWrites,
 }) async {
   final s = Scenario.load(app, name);
-  if (s.writesData && !allowWrites) {
-    throw Blocked(
-      '$name creates real data in ${app.maximoBase!.host}; add '
-      '--allow-writes if that is approved',
-    );
-  }
-  final local = LocalSettings.forApp(app.name);
-  if (s.login && (local.user == null || local.password == null)) {
-    throw Blocked('set MAXPROBE_USER and MAXPROBE_PASSWORD first');
-  }
+  final env = app.env;
+  final login = s.login
+      ? {'USER': env.username, 'PASSWORD': env.password}
+      : const <String, String>{};
   if (!maestroReady) throw Blocked('Maestro is missing; run: maxprobe setup');
   if (await apkPackage(apk) != app.package) {
     throw Blocked('this APK is not ${app.package}');
   }
-  final maximo = s.verify.isEmpty ? null : Maximo.forApp(app, local);
+  final d = deviceFor(app);
+  final maximo = s.verify.isEmpty ? null : Maximo.forApp(app);
   try {
-    return await _locked(() => _run(app, s, apk, local, maximo));
+    return await _locked(
+      d.slot.lock,
+      () => _run(app, s, d, apk, login, maximo),
+    );
   } finally {
     maximo?.close();
   }
@@ -148,8 +144,9 @@ Future<int> runScenario(
 Future<int> _run(
   AppConfig app,
   Scenario s,
+  Device d,
   String apk,
-  LocalSettings local,
+  Map<String, String> login,
   Maximo? maximo,
 ) async {
   final start = DateTime.now().toUtc();
@@ -162,29 +159,22 @@ Future<int> _run(
       'QA-AUTO-$stamp-${Random.secure().nextInt(0xffff).toRadixString(16)}';
   final out = Directory(p.join(app.dir.path, 'runs', '$stamp-${s.name}'))
     ..createSync(recursive: true);
-  final values = {
-    ...s.inputs,
-    'MARKER': marker,
-    if (s.login) ...{'USER': local.user!, 'PASSWORD': local.password!},
-  };
-  final secrets = [if (s.login) local.password!];
-  final d = Device();
+  final values = {...s.inputs, ...login, 'MARKER': marker};
+  final secrets = app.env.secrets;
   final checks = <String, bool>{};
   final records = <Map<String, Object?>>[];
   ({Verdict verdict, String reason}) result;
   try {
-    await guard(d, app);
+    await d.mustBeRunning();
+    await setNetwork(d, on: !s.offline, host: app.env.host);
     await d.adb(['uninstall', app.package], check: false);
     await d.adb(['install', apk], seconds: 180);
     await d.adb(['logcat', '-b', 'all', '-c'], check: false);
-    final asked = app.online ? dnsLog.lengthSync() : 0;
     await d.sh(
       'monkey -p ${app.package} -c android.intent.category.LAUNCHER 1',
     );
-    if (app.online) await _awaitServer(app, asked);
 
-    final (code, text) = await _maestro(app, s, values, out);
-    await checkStillOffline(d, app);
+    final (code, text) = await _maestro(d.slot, s, values, out);
     File(
       p.join(out.path, 'maestro.txt'),
     ).writeAsStringSync(redact(text, secrets));
@@ -231,6 +221,7 @@ Future<int> _run(
   final report = {
     'app': app.name,
     'scenario': s.name,
+    'server': ?app.env.host,
     'verdict': result.verdict.label,
     'reason': result.reason,
     'started_utc': start.toIso8601String(),
@@ -255,22 +246,8 @@ Future<int> _run(
   return result.verdict.exitCode;
 }
 
-/// Before any password is typed, the app itself must have asked for the
-/// approved server.
-Future<void> _awaitServer(AppConfig app, int from) async {
-  final host = app.maximoBase!.host;
-  final end = DateTime.now().add(const Duration(seconds: 60));
-  while (DateTime.now().isBefore(end)) {
-    if (dnsLog.readAsStringSync().substring(from).contains('ALLOW $host\n')) {
-      return;
-    }
-    await Future<void>.delayed(const Duration(seconds: 1));
-  }
-  throw Blocked('the app never contacted $host, so no login was attempted');
-}
-
 Future<(int, String)> _maestro(
-  AppConfig app,
+  Slot slot,
   Scenario s,
   Map<String, String> values,
   Directory out,
@@ -290,12 +267,15 @@ Future<(int, String)> _maestro(
         '-classpath',
         p.join(maestroLib, '*'),
         'maestro.cli.AppKt',
-        ...['--device', serial, 'test', '--no-ansi'],
+        ...['--driver-host-port', '${slot.maestroPort}'],
+        ...['--device', slot.serial, 'test', '--no-ansi'],
         ...['--test-output-dir', out.path, '--debug-output', out.path],
         p.join(stage.path, p.basename(s.flow.path)),
       ],
       environment: {
         ...toolEnvironment(),
+        // Its helper needs more than the usual 15 s when two emulators are busy.
+        'MAESTRO_DRIVER_STARTUP_TIMEOUT': '60000',
         for (final v in values.entries) 'MAESTRO_${v.key}': v.value,
       },
       workingDirectory: out.path,

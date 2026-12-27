@@ -22,15 +22,15 @@ appId: com.example.app
 
 - Labels are patterns that must match the whole text, so end with `.*` when a label has more after it.
 - Close the keyboard before pressing something it may cover.
-- To lose the network during a test, use `setAirplaneMode: enabled`. An offline app's scenarios can't turn it back on.
+- To lose the network during a test, use `setAirplaneMode: enabled`, and `disabled` to get it back. To have none from the start, put `offline: true` in the other file.
 - To replace existing text, tap the right end of the field first (`point: "95%,50%"`), then use `eraseText`.
 
 ## What must be true: `create-sr.yaml`
 
 ```yaml
 description: A request made in the app is saved once with the right values.
-login: true          # provides ${USER} and ${PASSWORD}
-writes_data: true    # needs --allow-writes
+login: true          # provides ${USER} and ${PASSWORD} from .env
+writes_data: true    # shown in the list, so people know
 
 inputs:
   PHONE: "0500000000"
