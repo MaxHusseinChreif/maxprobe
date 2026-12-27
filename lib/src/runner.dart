@@ -184,6 +184,7 @@ Future<int> _run(
     if (app.online) await _awaitServer(app, asked);
 
     final (code, text) = await _maestro(app, s, values, out);
+    await checkStillOffline(d, app);
     File(
       p.join(out.path, 'maestro.txt'),
     ).writeAsStringSync(redact(text, secrets));

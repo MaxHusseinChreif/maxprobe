@@ -95,6 +95,40 @@ void main() {
       );
     });
 
+    test('an offline app cannot turn the network on', () {
+      for (final step in [
+        '- setAirplaneMode: disabled',
+        r'- setAirplaneMode: ${X}',
+        '- toggleAirplaneMode',
+        '- toggleAirplaneMode:',
+        '- repeat:\n    times: 1\n    commands:\n      - toggleAirplaneMode',
+      ]) {
+        final flow = 'appId: a\n---\n$step\n';
+        final yaml = 'description: d\ninputs: {X: disabled}\n';
+        expect(
+          () => Scenario.load(app(yaml, flow, config: offlineApp), 'a'),
+          blocked('cannot turn the network on'),
+          reason: step,
+        );
+        Scenario.load(app(yaml, flow), 'a');
+        // The step may be in another flow that this one runs.
+        final split = makeApp(offlineApp, {
+          'a.yaml': yaml,
+          'a.flow.yaml': 'appId: a\n---\n- runFlow: b.flow.yaml\n',
+          'b.flow.yaml': flow,
+        });
+        expect(() => Scenario.load(split, 'a'), blocked('b.flow.yaml'));
+      }
+      Scenario.load(
+        app(
+          'description: d\n',
+          'appId: a\n---\n# toggleAirplaneMode\n- setAirplaneMode: enabled\n',
+          config: offlineApp,
+        ),
+        'a',
+      );
+    });
+
     test('a password in the flow needs login: true', () {
       expect(
         () => Scenario.load(app('description: d\n', r'${PASSWORD}'), 'a'),

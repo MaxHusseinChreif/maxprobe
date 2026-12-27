@@ -51,6 +51,33 @@ String _text(Map<String, Object?> m, String key, String where) {
   return v.trim();
 }
 
+/// Whether a Maestro flow has a step that could turn the network on.
+bool turnsNetworkOn(Object? step) => switch (step) {
+  Map() => step.entries.any(
+    (e) =>
+        e.key == 'toggleAirplaneMode' ||
+        (e.key == 'setAirplaneMode' && e.value != 'enabled') ||
+        turnsNetworkOn(e.value),
+  ),
+  List() => step.any(turnsNetworkOn),
+  _ => step == 'toggleAirplaneMode',
+};
+
+/// One flow can run another, so an offline app's flows are all checked.
+void _requireOfflineFlows(Directory scenarios) {
+  for (final f in scenarios.listSync().whereType<File>()) {
+    if (!f.path.endsWith('.flow.yaml')) continue;
+    final name = p.basename(f.path);
+    try {
+      if (loadYamlStream(f.readAsStringSync()).any(turnsNetworkOn)) {
+        throw Blocked('$name: an offline app cannot turn the network on');
+      }
+    } on YamlException catch (e) {
+      throw Blocked('$name: ${e.message}');
+    }
+  }
+}
+
 class KnownIssue {
   KnownIssue(this.id, this.pattern);
   final String id;
@@ -287,6 +314,7 @@ class Scenario {
     if (!app.online && (s.login || s.writesData || verify.isNotEmpty)) {
       throw Blocked('$where: an offline app cannot log in, write or verify');
     }
+    if (!app.online) _requireOfflineFlows(flow.parent);
     if (s.writesData && !steps.contains(r'${MARKER}')) {
       throw Blocked('$where: a scenario that writes must type \${MARKER}');
     }

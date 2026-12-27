@@ -22,6 +22,7 @@ appId: com.example.app
 
 - Labels are patterns that must match the whole text, so end with `.*` when a label has more after it.
 - Close the keyboard before pressing something it may cover.
+- To lose the network during a test, use `setAirplaneMode: enabled`. An offline app's scenarios can't turn it back on.
 - To replace existing text, tap the right end of the field first (`point: "95%,50%"`), then use `eraseText`.
 
 ## What must be true: `create-sr.yaml`
